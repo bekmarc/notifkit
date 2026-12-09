@@ -6174,3 +6174,713 @@ describe("MailgunTransport (Webhooks)", () => {
     expect(await transport.parseWebhook(JSON.parse(body), body, {})).toHaveLength(1);
   });
 });
+
+// ─── SendGrid ────────────────────────────────────────────────────────────────
+
+import { SendGridTransport } from "../packages/provider-sendgrid/src/index.js";
+
+// Made-up key, ids and addresses: nothing here belongs to a real account. The
+// webhook key pair is generated for the run.
+const SENDGRID_KEY = "SG.testkeytestkey.testkeytestkeytestkey";
+const SENDGRID_ID = "Jwq0ZBDcTxiWT7w0YcbEGQ";
+const sendGridKeys = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+const SENDGRID_PUBLIC_KEY = sendGridKeys.publicKey
+  .export({ type: "spki", format: "der" })
+  .toString("base64");
+
+function sendGrid(options: Record<string, unknown> = {}) {
+  return new SendGridTransport({
+    apiKey: SENDGRID_KEY,
+    from: "Acme <no-reply@example.com>",
+    webhookPublicKey: SENDGRID_PUBLIC_KEY,
+    ...options,
+  });
+}
+
+/** Stubs `fetch` with one SendGrid response. */
+function stubSendGrid(status: number, body: unknown = "", headers: Record<string, string> = {}) {
+  const text = typeof body === "string" ? body : JSON.stringify(body);
+  const fn = vi
+    .fn()
+    .mockImplementation(async () => new Response(text || null, { status, headers }));
+  vi.stubGlobal("fetch", fn);
+  return fn;
+}
+
+/** The URL, RequestInit, headers and JSON body of the Nth request. */
+function sendGridCall(fn: ReturnType<typeof stubSendGrid>, n = 0) {
+  const [url, init] = fn.mock.calls[n]! as [string, RequestInit];
+  return {
+    url,
+    init,
+    headers: init.headers as Record<string, string>,
+    body: JSON.parse(init.body as string),
+  };
+}
+
+function sendGridTask(overrides: Record<string, unknown> = {}): any {
+  return {
+    taskId: "task-uuid-sg-1",
+    destination: "ada@example.com",
+    priority: "normal",
+    renderedContent: { content: { subject: "Order shipped", text: "Order #9481 is on its way." } },
+    ...overrides,
+  };
+}
+
+const ACCEPTED = { "X-Message-Id": SENDGRID_ID };
+
+/** One SendGrid error body. */
+const sendGridError = (message: string, field: string | null = null) => ({
+  errors: [{ message, field, help: null }],
+});
+
+/** A webhook request signed the way SendGrid signs one: timestamp, then the raw body. */
+function sendGridWebhook(
+  events: unknown,
+  {
+    key = sendGridKeys.privateKey,
+    timestamp = String(Math.floor(Date.now() / 1000)),
+  }: { key?: typeof sendGridKeys.privateKey; timestamp?: string } = {},
+) {
+  // SendGrid ends its payload with a line break, which is part of what it signs.
+  const body = `${JSON.stringify(events)}\r\n`;
+  const signature = signWithKey("sha256", Buffer.from(timestamp + body), {
+    key,
+    dsaEncoding: "der",
+  }).toString("base64");
+  return {
+    body,
+    headers: {
+      "x-twilio-email-event-webhook-signature": signature,
+      "x-twilio-email-event-webhook-timestamp": timestamp,
+    } as Record<string, string | string[] | undefined>,
+  };
+}
+
+function sendGridEvent(overrides: Record<string, unknown> = {}) {
+  return {
+    email: "ada@example.com",
+    timestamp: 1765238400,
+    event: "bounce",
+    type: "bounce",
+    bounce_classification: "Invalid Address",
+    reason: "550 5.1.1 The email account that you tried to reach does not exist.",
+    status: "5.1.1",
+    sg_event_id: "Ym91bmNlLTAtMTIzNDU2Nzg",
+    sg_message_id: `${SENDGRID_ID}.recvd-5f54b5d587-4v5vt-1-63E21C2B-13.0`,
+    ...overrides,
+  };
+}
+
+/** Signs `events` and returns what the transport makes of them. */
+async function parseSendGrid(events: unknown, transport = sendGrid()) {
+  const { body, headers } = sendGridWebhook(events);
+  return transport.parseWebhook(JSON.parse(body), body, headers);
+}
+
+describe("SendGridTransport (Email Provider)", () => {
+  const logger = () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) as any;
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("delivers the email channel and mounts the webhook only with a verification key", () => {
+    expect(sendGrid().channel).toBe("email");
+    expect(sendGrid().limits).toEqual({ limit: 1000, windowSeconds: 10 });
+    expect(sendGrid().webhookPath).toBe("/webhooks/sendgrid");
+    expect(sendGrid({ webhookPublicKey: undefined }).webhookPath).toBeUndefined();
+    expect(sendGrid({ webhookPublicKey: "  " }).webhookPath).toBeUndefined();
+  });
+
+  it("posts the email to mail/send and returns the X-Message-Id", async () => {
+    const fetchMock = stubSendGrid(202, "", ACCEPTED);
+
+    const result = await sendGrid().send(sendGridTask());
+
+    expect(result).toEqual({ success: true, providerMessageId: SENDGRID_ID });
+    const { url, init, headers, body } = sendGridCall(fetchMock);
+    expect(url).toBe("https://api.sendgrid.com/v3/mail/send");
+    expect(init.method).toBe("POST");
+    expect(init.redirect).toBe("manual");
+    expect(init.signal).toBeInstanceOf(AbortSignal);
+    expect(headers).toEqual({
+      Authorization: `Bearer ${SENDGRID_KEY}`,
+      "Content-Type": "application/json",
+    });
+    expect(body).toEqual({
+      personalizations: [{ to: [{ email: "ada@example.com" }] }],
+      from: { email: "no-reply@example.com", name: "Acme" },
+      subject: "Order shipped",
+      content: [
+        { type: "text/plain", value: "Order #9481 is on its way." },
+        { type: "text/html", value: "<p>Order #9481 is on its way.</p>" },
+      ],
+    });
+  });
+
+  it("sends to the EU API when given its base URL", async () => {
+    const fetchMock = stubSendGrid(202, "", ACCEPTED);
+
+    await sendGrid({ baseUrl: "https://api.eu.sendgrid.com/" }).send(sendGridTask());
+
+    expect(sendGridCall(fetchMock).url).toBe("https://api.eu.sendgrid.com/v3/mail/send");
+  });
+
+  it.each([
+    [{ apiKey: "" }, "SendGrid apiKey is required"],
+    [{ apiKey: "   " }, "SendGrid apiKey is required"],
+    [{ from: "" }, "SendGrid from must be an address"],
+    [{ from: "Acme" }, "SendGrid from must be an address"],
+    [{ from: "a@example.com, b@example.com" }, "SendGrid from must be an address"],
+    [{ baseUrl: "http://api.sendgrid.com" }, "SendGrid baseUrl must be an https URL"],
+    [{ webhookPublicKey: "not-a-key" }, "SendGrid webhookPublicKey is not a public key"],
+  ])("refuses %o when constructed", (options, message) => {
+    expect(() => sendGrid(options)).toThrow(message);
+  });
+
+  it.each([
+    ["no-reply@example.com", { email: "no-reply@example.com" }],
+    ["Acme <no-reply@example.com>", { email: "no-reply@example.com", name: "Acme" }],
+    ['"Acme, Inc." <no-reply@example.com>', { email: "no-reply@example.com", name: "Acme, Inc." }],
+  ])("reads the sender %s", async (from, expected) => {
+    const fetchMock = stubSendGrid(202, "", ACCEPTED);
+
+    await sendGrid({ from }).send(sendGridTask());
+
+    expect(sendGridCall(fetchMock).body.from).toEqual(expected);
+  });
+
+  it("uses the template's own sender, reply-to and subject", async () => {
+    const fetchMock = stubSendGrid(202, "", ACCEPTED);
+    const content = {
+      from: "News <news@example.com>",
+      replyTo: "support@example.com",
+      subject: "Weekly digest",
+      text: "Hello",
+    };
+
+    await sendGrid().send(sendGridTask({ renderedContent: { content } }));
+
+    expect(sendGridCall(fetchMock).body).toMatchObject({
+      from: { email: "news@example.com", name: "News" },
+      reply_to: { email: "support@example.com" },
+      subject: "Weekly digest",
+    });
+  });
+
+  it("keeps the transport's sender when the template's isn't an address", async () => {
+    const fetchMock = stubSendGrid(202, "", ACCEPTED);
+
+    await sendGrid().send(
+      sendGridTask({
+        renderedContent: { content: { from: "News", replyTo: "nobody", text: "x" } },
+      }),
+    );
+
+    const { body } = sendGridCall(fetchMock);
+    expect(body.from).toEqual({ email: "no-reply@example.com", name: "Acme" });
+    expect(body).not.toHaveProperty("reply_to");
+  });
+
+  it.each([
+    [{ title: "From title", text: "x" }, "From title"],
+    [{ text: "x" }, "Notification"],
+  ])("falls back to the title, then a default, for the subject: %o", async (content, subject) => {
+    const fetchMock = stubSendGrid(202, "", ACCEPTED);
+
+    await sendGrid().send(sendGridTask({ renderedContent: { content } }));
+
+    expect(sendGridCall(fetchMock).body.subject).toBe(subject);
+  });
+
+  it("sends text/plain before text/html, and escapes text it turns into HTML", async () => {
+    const fetchMock = stubSendGrid(202, "", ACCEPTED);
+
+    await sendGrid().send(
+      sendGridTask({
+        renderedContent: { content: { subject: "s", html: "<b>Hi</b>", text: "t" } },
+      }),
+    );
+    await sendGrid().send(
+      sendGridTask({ renderedContent: { content: { subject: "s", htmlBody: "<i>Only</i>" } } }),
+    );
+    await sendGrid().send(
+      sendGridTask({
+        renderedContent: { content: { subject: "s", body: `<script>alert("x")</script>\nbye` } },
+      }),
+    );
+
+    expect(sendGridCall(fetchMock, 0).body.content).toEqual([
+      { type: "text/plain", value: "t" },
+      { type: "text/html", value: "<b>Hi</b>" },
+    ]);
+    expect(sendGridCall(fetchMock, 1).body.content).toEqual([
+      { type: "text/html", value: "<i>Only</i>" },
+    ]);
+    expect(sendGridCall(fetchMock, 2).body.content[1]).toEqual({
+      type: "text/html",
+      value: "<p>&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;<br>bye</p>",
+    });
+  });
+
+  it("passes the unsubscribe headers, and leaves out the ones SendGrid refuses", async () => {
+    const fetchMock = stubSendGrid(202, "", ACCEPTED);
+    const headers = {
+      "List-Unsubscribe": "<https://notifkit.example/v1/unsubscribe?token=abc>",
+      "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+      Subject: "not this one",
+      "reply-to": "nor@this.one",
+      "Content-Type": "text/plain",
+    };
+
+    await sendGrid().send(sendGridTask({ deliveryOptions: { headers } }));
+    await sendGrid().send(sendGridTask({ deliveryOptions: { headers: { Subject: "only" } } }));
+
+    expect(sendGridCall(fetchMock, 0).body.headers).toEqual({
+      "List-Unsubscribe": headers["List-Unsubscribe"],
+      "List-Unsubscribe-Post": headers["List-Unsubscribe-Post"],
+    });
+    expect(sendGridCall(fetchMock, 1).body).not.toHaveProperty("headers");
+  });
+
+  it("fails a task with no text or HTML without calling SendGrid", async () => {
+    const fetchMock = stubSendGrid(202, "", ACCEPTED);
+
+    const result = await sendGrid().send(
+      sendGridTask({ renderedContent: { content: { subject: "Only a subject" } } }),
+    );
+
+    expect(result).toEqual({ success: false, retryable: false, error: "No message body on task" });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("fails a task without a destination without calling SendGrid", async () => {
+    const fetchMock = stubSendGrid(202, "", ACCEPTED);
+
+    const result = await sendGrid().send(sendGridTask({ destination: undefined }));
+
+    expect(result).toEqual({
+      success: false,
+      retryable: false,
+      error: "No destination (recipient address) on task",
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["a list", "ada@example.com, eve@example.com"],
+    ["a display name", "Ada <ada@example.com>"],
+    ["a header injection", "ada@example.com\nBcc: eve@example.com"],
+    ["no @", "ada.example.com"],
+  ])("flags a destination that is %s, without calling SendGrid", async (_, destination) => {
+    const fetchMock = stubSendGrid(202, "", ACCEPTED);
+
+    const result = await sendGrid().send(sendGridTask({ destination }));
+
+    expect(result).toEqual({
+      success: false,
+      invalidToken: true,
+      retryable: false,
+      error: "Destination is not a single email address",
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("flags an address SendGrid refuses as invalid", async () => {
+    stubSendGrid(
+      400,
+      sendGridError("Does not contain a valid address.", "personalizations.0.to.0.email"),
+    );
+
+    const result = await sendGrid().send(sendGridTask({ destination: "ada@example" }));
+
+    expect(result).toEqual({
+      success: false,
+      invalidToken: true,
+      retryable: false,
+      error:
+        "SendGrid error 400: Does not contain a valid address. (personalizations.0.to.0.email)",
+    });
+  });
+
+  it.each([
+    [
+      400,
+      sendGridError("The from email does not contain a valid address.", "from.email"),
+      "The from email does not contain a valid address. (from.email)",
+    ],
+    [
+      401,
+      sendGridError("The provided authorization grant is invalid, expired, or revoked"),
+      "The provided authorization grant is invalid, expired, or revoked",
+    ],
+    [
+      403,
+      sendGridError(
+        "The from address does not match a verified Sender Identity. Mail cannot be sent until this error is resolved.",
+        "from",
+      ),
+      "The from address does not match a verified Sender Identity. Mail cannot be sent until this error is resolved. (from)",
+    ],
+    [413, sendGridError("content too large"), "content too large"],
+    [302, "", "HTTP 302"],
+  ])("gives up on a %s without flagging the address", async (status, body, reason) => {
+    stubSendGrid(status, body);
+
+    const result = await sendGrid().send(sendGridTask());
+
+    expect(result).toEqual({
+      success: false,
+      retryable: false,
+      error: `SendGrid error ${status}: ${reason}`,
+    });
+  });
+
+  it("lists every error SendGrid names", async () => {
+    stubSendGrid(400, {
+      errors: [
+        { message: "The subject is required.", field: "subject", help: null },
+        { message: "Invalid type.", field: "content.0.type", help: null },
+      ],
+    });
+
+    const result = await sendGrid().send(sendGridTask());
+
+    expect(result.error).toBe(
+      "SendGrid error 400: The subject is required. (subject); Invalid type. (content.0.type)",
+    );
+    expect(result.invalidToken).toBeUndefined();
+  });
+
+  it("waits for capacity after a 429", async () => {
+    stubSendGrid(429, sendGridError("too many requests"));
+
+    const result = await sendGrid().send(sendGridTask());
+
+    expect(result).toEqual({
+      success: false,
+      throttled: true,
+      error: "SendGrid error 429: too many requests",
+    });
+  });
+
+  it.each([
+    [500, sendGridError("internal server error"), "internal server error"],
+    [502, "<html>Bad Gateway</html>", "<html>Bad Gateway</html>"],
+    [503, "", "HTTP 503"],
+  ])("retries a %s", async (status, body, reason) => {
+    stubSendGrid(status, body);
+
+    const result = await sendGrid().send(sendGridTask());
+
+    expect(result).toEqual({ success: false, error: `SendGrid error ${status}: ${reason}` });
+  });
+
+  it("cuts a long error page to 200 characters", async () => {
+    stubSendGrid(502, "x".repeat(250));
+
+    const result = await sendGrid().send(sendGridTask());
+
+    expect(result.error).toBe(`SendGrid error 502: ${"x".repeat(200)}…`);
+  });
+
+  it.each([202, 200])("does not count a %s without an X-Message-Id as sent", async (status) => {
+    stubSendGrid(status, "");
+
+    const result = await sendGrid().send(sendGridTask());
+
+    expect(result).toEqual({
+      success: false,
+      retryable: false,
+      error: `SendGrid answered ${status} without an X-Message-Id, so the send is unconfirmed`,
+    });
+  });
+
+  it("retries a network error or a timeout", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new TypeError("fetch failed")));
+
+    const result = await sendGrid().send(sendGridTask());
+
+    expect(result).toEqual({ success: false, error: "fetch failed" });
+  });
+
+  it("sends with delivery's own signal, so delivery can cancel it", async () => {
+    const fetchMock = stubSendGrid(202, "", ACCEPTED);
+    const worker = new AbortController();
+
+    await sendGrid().send(sendGridTask({ signal: worker.signal }));
+    await sendGrid().send(sendGridTask());
+
+    expect(sendGridCall(fetchMock, 0).init.signal).toBe(worker.signal);
+    expect(sendGridCall(fetchMock, 1).init.signal).toBeInstanceOf(AbortSignal);
+    expect(sendGridCall(fetchMock, 1).init.signal).not.toBe(worker.signal);
+  });
+
+  it("logs a failed send without the key", async () => {
+    stubSendGrid(401, sendGridError("authorization required"));
+    const log = logger();
+
+    await sendGrid({ logger: log }).send(sendGridTask());
+
+    expect(log.warn).toHaveBeenCalledWith(
+      {
+        taskId: "task-uuid-sg-1",
+        status: 401,
+        error: "authorization required",
+        invalidToken: false,
+      },
+      "SendGrid send failed",
+    );
+    expect(JSON.stringify(log.warn.mock.calls)).not.toContain(SENDGRID_KEY);
+  });
+});
+
+describe("SendGridTransport (Webhooks)", () => {
+  const logger = () => ({ info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() }) as any;
+
+  it("accepts a webhook signed with the account's key", () => {
+    const { body, headers } = sendGridWebhook([sendGridEvent()]);
+
+    expect(sendGrid().verifyWebhook(body, headers)).toBe(true);
+  });
+
+  it("takes the verification key as PEM too, and the headers in any case", () => {
+    const pem = sendGridKeys.publicKey.export({ type: "spki", format: "pem" }).toString();
+    const { body, headers } = sendGridWebhook([sendGridEvent()]);
+
+    expect(
+      sendGrid({ webhookPublicKey: pem }).verifyWebhook(body, {
+        "X-Twilio-Email-Event-Webhook-Signature": [
+          headers["x-twilio-email-event-webhook-signature"] as string,
+        ],
+        "X-Twilio-Email-Event-Webhook-Timestamp": headers["x-twilio-email-event-webhook-timestamp"],
+      }),
+    ).toBe(true);
+  });
+
+  it.each([
+    [
+      "another key",
+      () =>
+        sendGridWebhook([sendGridEvent()], {
+          key: generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey,
+        }),
+    ],
+    [
+      "a body changed after signing",
+      () => {
+        const signed = sendGridWebhook([sendGridEvent()]);
+        return { ...signed, body: signed.body.replace("ada@example.com", "eve@example.com") };
+      },
+    ],
+    [
+      "a body without its trailing line break",
+      () => {
+        const signed = sendGridWebhook([sendGridEvent()]);
+        return { ...signed, body: signed.body.trimEnd() };
+      },
+    ],
+    [
+      "a timestamp changed after signing",
+      () => {
+        const signed = sendGridWebhook([sendGridEvent()], { timestamp: "1765238400" });
+        return {
+          ...signed,
+          headers: { ...signed.headers, "x-twilio-email-event-webhook-timestamp": "1765238401" },
+        };
+      },
+    ],
+    [
+      "no signature header",
+      () => {
+        const signed = sendGridWebhook([sendGridEvent()]);
+        return {
+          ...signed,
+          headers: { "x-twilio-email-event-webhook-timestamp": "1765238400" },
+        };
+      },
+    ],
+    [
+      "no timestamp header",
+      () => {
+        const signed = sendGridWebhook([sendGridEvent()]);
+        return {
+          ...signed,
+          headers: {
+            "x-twilio-email-event-webhook-signature":
+              signed.headers["x-twilio-email-event-webhook-signature"],
+          },
+        };
+      },
+    ],
+    [
+      "a signature that isn't one",
+      () => {
+        const signed = sendGridWebhook([sendGridEvent()]);
+        return {
+          ...signed,
+          headers: {
+            ...signed.headers,
+            "x-twilio-email-event-webhook-signature": "bm90IGEgc2lnbmF0dXJl",
+          },
+        };
+      },
+    ],
+  ])("refuses a webhook with %s", (_, make) => {
+    const { body, headers } = make();
+
+    expect(sendGrid().verifyWebhook(body, headers)).toBe(false);
+  });
+
+  it("refuses every webhook when no verification key is configured", () => {
+    const log = logger();
+    const { body, headers } = sendGridWebhook([sendGridEvent()]);
+
+    expect(
+      sendGrid({ webhookPublicKey: undefined, logger: log }).verifyWebhook(body, headers),
+    ).toBe(false);
+    expect(log.error).toHaveBeenCalledWith(
+      "SendGrid webhook rejected: webhookPublicKey is not configured, cannot verify signature",
+    );
+  });
+
+  it("maps a bounce on an invalid address to a hard bounce, with what SendGrid said", async () => {
+    expect(await parseSendGrid([sendGridEvent()])).toEqual([
+      {
+        providerMessageId: SENDGRID_ID,
+        status: "bounced",
+        bounceType: "hard",
+        recipient: "ada@example.com",
+        timestamp: new Date(1765238400000),
+        metadata: {
+          event: "bounce",
+          type: "bounce",
+          reason: "550 5.1.1 The email account that you tried to reach does not exist.",
+          status: "5.1.1",
+          bounce_classification: "Invalid Address",
+        },
+      },
+    ]);
+  });
+
+  it.each([
+    // Only a mailbox that is gone suppresses the address.
+    [{ bounce_classification: undefined }, "hard"],
+    [{ bounce_classification: "Reputation" }, "soft"],
+    [{ bounce_classification: "Content" }, "soft"],
+    [{ bounce_classification: "Technical" }, "soft"],
+    [{ bounce_classification: "Frequency/Volume" }, "soft"],
+    [{ bounce_classification: "Mailbox Unavailable" }, "soft"],
+    [{ bounce_classification: "Unclassified" }, "soft"],
+    [{ type: "blocked" }, "soft"],
+    [{ type: "blocked", bounce_classification: undefined }, "soft"],
+    [{ event: "deferred", type: undefined, response: "451 try again later" }, "soft"],
+  ])("maps a failure with %o to a %s bounce", async (overrides, bounceType) => {
+    const [event] = await parseSendGrid([sendGridEvent(overrides)]);
+
+    expect(event).toMatchObject({ status: "bounced", bounceType });
+  });
+
+  it.each([
+    ["Bounced Address", { status: "bounced", bounceType: "hard" }],
+    ["Invalid", { status: "bounced", bounceType: "hard" }],
+    ["Unsubscribed Address", { status: "unsubscribed" }],
+    ["Group Unsubscribe", { status: "unsubscribed" }],
+    ["Spam Reporting Address", { status: "complained" }],
+    // The message was wrong, or SendGrid stopped trying: nothing about the address.
+    ["Expired", { status: "bounced", bounceType: "soft" }],
+    ["Template Render Failure", { status: "bounced", bounceType: "soft" }],
+    [undefined, { status: "bounced", bounceType: "soft" }],
+  ])("maps a message dropped for %s", async (reason, expected) => {
+    const [event] = await parseSendGrid([
+      sendGridEvent({
+        event: "dropped",
+        type: undefined,
+        bounce_classification: undefined,
+        reason,
+      }),
+    ]);
+
+    expect(event).toMatchObject(expected);
+    if (expected.status !== "bounced") expect(event).not.toHaveProperty("bounceType");
+  });
+
+  it.each([
+    [{ event: "spamreport" }, { status: "complained" }],
+    [{ event: "unsubscribe" }, { status: "unsubscribed" }],
+    [{ event: "group_unsubscribe" }, { status: "unsubscribed" }],
+    [{ event: "open" }, { status: "opened" }],
+    [
+      { event: "open", sg_machine_open: true },
+      { status: "opened", metadata: expect.objectContaining({ machineOpen: true }) },
+    ],
+    [
+      { event: "click", url: "https://example.com/orders/9481" },
+      {
+        status: "clicked",
+        metadata: expect.objectContaining({ url: "https://example.com/orders/9481" }),
+      },
+    ],
+  ])("maps %o", async (overrides, expected) => {
+    const [event] = await parseSendGrid([
+      sendGridEvent({ type: undefined, bounce_classification: undefined, ...overrides }),
+    ]);
+
+    expect(event).toMatchObject({ providerMessageId: SENDGRID_ID, ...expected });
+    expect(event).not.toHaveProperty("bounceType");
+  });
+
+  it("maps each event of a batch, and skips the ones notifkit doesn't track", async () => {
+    const events = await parseSendGrid([
+      sendGridEvent({ event: "processed" }),
+      sendGridEvent({ event: "delivered", response: "250 OK" }),
+      sendGridEvent({ event: "open", email: "bob@example.com", timestamp: 1765238460 }),
+      sendGridEvent({ event: "group_resubscribe" }),
+      sendGridEvent({ event: "spamreport", email: "eve@example.com" }),
+      sendGridEvent({ event: "bounce", sg_message_id: undefined }),
+      "not an event",
+    ]);
+
+    expect(events.map((e) => [e.status, e.recipient])).toEqual([
+      ["opened", "bob@example.com"],
+      ["complained", "eve@example.com"],
+    ]);
+    expect(events[0]!.timestamp).toEqual(new Date(1765238460000));
+  });
+
+  it.each([
+    [`${SENDGRID_ID}.recvd-5f54b5d587-4v5vt-1-63E21C2B-13.0`, SENDGRID_ID],
+    ["14c5d75ce93.dfd.64b469.filter0001.16648.5515E0B88.0", "14c5d75ce93.dfd.64b469"],
+    [SENDGRID_ID, SENDGRID_ID],
+  ])("cuts sg_message_id %s back to the send's X-Message-Id", async (sgMessageId, expected) => {
+    const [event] = await parseSendGrid([sendGridEvent({ sg_message_id: sgMessageId })]);
+
+    expect(event!.providerMessageId).toBe(expected);
+  });
+
+  it("reads a timestamp given as a string, and falls back to now without one", async () => {
+    const [asString, missing] = await parseSendGrid([
+      sendGridEvent({ timestamp: "1765238400" }),
+      sendGridEvent({ timestamp: undefined }),
+    ]);
+
+    expect(asString!.timestamp).toEqual(new Date(1765238400000));
+    expect(Date.now() - missing!.timestamp!.getTime()).toBeLessThan(5_000);
+  });
+
+  it("reads only a signed body, never one that fails the check", async () => {
+    const transport = sendGrid();
+    const signed = sendGridWebhook([sendGridEvent()]);
+    const forged = signed.body.replace("ada@example.com", "eve@example.com");
+
+    expect(await transport.parseWebhook(JSON.parse(forged), forged, signed.headers)).toEqual([]);
+    expect(await transport.parseWebhook([sendGridEvent()])).toEqual([]);
+    expect(await transport.parseWebhook([sendGridEvent()], signed.body)).toEqual([]);
+  });
+
+  it("ignores a signed body that isn't a batch of events", async () => {
+    expect(await parseSendGrid({ event: "bounce" })).toEqual([]);
+  });
+});

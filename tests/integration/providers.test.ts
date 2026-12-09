@@ -13,6 +13,7 @@ import { ConsoleTransport } from "../../packages/provider-console/src/index.js";
 import { WebPushTransport } from "../../packages/provider-web-push/src/index.js";
 import { OneSignalTransport } from "../../packages/provider-onesignal/src/index.js";
 import { MailgunTransport } from "../../packages/provider-mailgun/src/index.js";
+import { SendGridTransport } from "../../packages/provider-sendgrid/src/index.js";
 import type { NotificationDispatchedPayload } from "@/contracts/index.js";
 import { startFakeInternet, type FakeInternet } from "./support/fake-internet.js";
 import { useInfra, waitFor } from "./support/infra.js";
@@ -1277,6 +1278,147 @@ describe("MailgunTransport", () => {
   });
 });
 
+// ─── SendGrid ───────────────────────────────────────────────────────────────
+
+describe("SendGridTransport", () => {
+  const SENDGRID = "api.sendgrid.com";
+  const sg = new SendGridTransport({
+    apiKey: "SG.testkeytestkey.testkeytestkey",
+    from: "Acme <no-reply@example.com>",
+  });
+  const mail = (overrides: Parameters<typeof task>[0] = {}) =>
+    task({
+      channel: "email",
+      destination: "ada@example.com",
+      content: {
+        subject: "Commande expédiée 📦",
+        text: "Votre commande n°9481 est en route.\nMerci <3",
+        replyTo: "Support <help@example.com>",
+      },
+      ...overrides,
+    });
+  const accepted = (id: string) => ({ status: 202, headers: { "x-message-id": id } });
+
+  it("sends the email as JSON with a bearer key, and reads the id from the X-Message-Id header", async () => {
+    net.on(SENDGRID, () => accepted("Jwq0ZBDcTxiWT7w0YcbEGQ"));
+    const headers = {
+      "List-Unsubscribe": "<https://notifkit.example/v1/unsubscribe?token=abc>",
+      "List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+    };
+
+    const r = await sg.send(
+      mail({ deliveryOptions: { maxAttempts: 3, timeoutMs: 2_000, headers } }),
+    );
+
+    expect(r).toEqual({ success: true, providerMessageId: "Jwq0ZBDcTxiWT7w0YcbEGQ" });
+    const req = net.requests[0]!;
+    expect(req.method).toBe("POST");
+    expect(req.path).toBe("/v3/mail/send");
+    expect(req.headers.authorization).toBe("Bearer SG.testkeytestkey.testkeytestkey");
+    expect(req.headers["content-type"]).toBe("application/json");
+    expect(req.json()).toEqual({
+      personalizations: [{ to: [{ email: "ada@example.com" }] }],
+      from: { email: "no-reply@example.com", name: "Acme" },
+      reply_to: { email: "help@example.com", name: "Support" },
+      subject: "Commande expédiée 📦",
+      content: [
+        { type: "text/plain", value: "Votre commande n°9481 est en route.\nMerci <3" },
+        { type: "text/html", value: "<p>Votre commande n°9481 est en route.<br>Merci &lt;3</p>" },
+      ],
+      headers,
+    });
+  });
+
+  it("sends to the EU API", async () => {
+    const eu = new SendGridTransport({
+      apiKey: "SG.testkeytestkey.testkeytestkey",
+      from: "no-reply@example.eu",
+      baseUrl: "https://api.eu.sendgrid.com",
+    });
+    net.on("api.eu.sendgrid.com", () => accepted("eu-message"));
+
+    expect(await eu.send(mail())).toEqual({ success: true, providerMessageId: "eu-message" });
+    expect(net.requests[0]!.host).toBe("api.eu.sendgrid.com");
+  });
+
+  it("flags an address SendGrid refuses, but not a sender it hasn't verified", async () => {
+    net.on(SENDGRID, () => ({
+      status: 400,
+      json: {
+        errors: [
+          {
+            message: "Does not contain a valid address.",
+            field: "personalizations.0.to.0.email",
+            help: "http://sendgrid.com/docs/API_Reference/Web_API_v3/Mail/errors.html#message.personalizations.to",
+          },
+        ],
+      },
+    }));
+    expect(await sg.send(mail({ destination: "ada@example" }))).toMatchObject({
+      success: false,
+      invalidToken: true,
+      retryable: false,
+    });
+
+    net.on(SENDGRID, () => ({
+      status: 403,
+      json: {
+        errors: [
+          {
+            message:
+              "The from address does not match a verified Sender Identity. Mail cannot be sent until this error is resolved.",
+            field: "from",
+            help: null,
+          },
+        ],
+      },
+    }));
+    const refused = await sg.send(mail());
+    expect(refused).toMatchObject({ success: false, retryable: false });
+    expect(refused.invalidToken).toBeUndefined();
+  });
+
+  it("never sends to a destination that is not one address", async () => {
+    net.on(SENDGRID, () => accepted("x"));
+    for (const bad of [
+      "ada@example.com, eve@example.com",
+      "Ada <ada@example.com>",
+      "ada@example.com\r\nBcc: eve@example.com",
+    ]) {
+      expect(await sg.send(mail({ destination: bad }))).toMatchObject({
+        success: false,
+        invalidToken: true,
+      });
+    }
+    expect(net.requests).toEqual([]);
+  });
+
+  it("does not follow a redirect, retries an outage, and gives up on a hung API within the task's timeout", async () => {
+    net.on(SENDGRID, (req) =>
+      req.method === "POST"
+        ? { status: 301, headers: { location: "https://api.eu.sendgrid.com/v3/mail/send" } }
+        : accepted("x"),
+    );
+    expect(await sg.send(mail())).toMatchObject({ success: false, retryable: false });
+    expect(net.requests.map((r) => r.method)).toEqual(["POST"]);
+
+    net.on(SENDGRID, () => ({
+      status: 500,
+      json: { errors: [{ message: "internal server error" }] },
+    }));
+    expect(await sg.send(mail())).toEqual({
+      success: false,
+      error: "SendGrid error 500: internal server error",
+    });
+
+    net.on(SENDGRID, () => ({ delayMs: 3_000, ...accepted("late") }));
+    const started = Date.now();
+    const hung = await sg.send(mail({ deliveryOptions: { maxAttempts: 3, timeoutMs: 300 } }));
+    expect(hung.success).toBe(false);
+    expect(Date.now() - started).toBeLessThan(2_000);
+  });
+});
+
 // ─── Which failures are worth retrying ─────────────────────────────────────
 //
 // `retryable: false` tells delivery that sending again cannot help: it fails
@@ -1592,6 +1734,42 @@ describe("which failures are worth retrying", () => {
       expect(notPermanent(await mg.send(mail()))).toBe(true);
       net.on(MAILGUN, () => "hang-up");
       expect(notPermanent(await mg.send(mail()))).toBe(true);
+    });
+  });
+  describe("SendGrid", () => {
+    const SENDGRID = "api.sendgrid.com";
+    const sg = new SendGridTransport({
+      apiKey: "SG.testkeytestkey.testkeytestkey",
+      from: "no-reply@example.com",
+    });
+    const mail = () => task({ channel: "email", destination: "ada@example.com" });
+    const rejection =
+      (status: number, message: string, field: string | null = null): Reply =>
+      () => ({ status, json: { errors: [{ message, field, help: null }] } });
+
+    it("gives up on a request SendGrid refused, without flagging the address", async () => {
+      for (const reply of [
+        rejection(401, "The provided authorization grant is invalid, expired, or revoked"),
+        rejection(403, "The from address does not match a verified Sender Identity.", "from"),
+        rejection(400, "The from email does not contain a valid address.", "from.email"),
+        rejection(413, "content too large"),
+      ]) {
+        net.on(SENDGRID, reply);
+        const refused = await sg.send(mail());
+        expect(refused).toMatchObject(permanent);
+        expect(refused.invalidToken).toBeUndefined();
+      }
+    });
+
+    it("tries again after a rate limit, a server error or a dropped connection", async () => {
+      net.on(SENDGRID, rejection(429, "too many requests"));
+      const limited = await sg.send(mail());
+      expect(notPermanent(limited)).toBe(true);
+      expect(limited.throttled).toBe(true);
+      net.on(SENDGRID, () => ({ status: 503, text: "" }));
+      expect(notPermanent(await sg.send(mail()))).toBe(true);
+      net.on(SENDGRID, () => "hang-up");
+      expect(notPermanent(await sg.send(mail()))).toBe(true);
     });
   });
 });
